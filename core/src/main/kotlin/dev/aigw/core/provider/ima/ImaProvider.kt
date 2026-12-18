@@ -65,12 +65,15 @@ class ImaProvider(
         return ProviderAccount(id, "ima", "ima", secret.toString())
     }
 
-    override fun listModels(account: ProviderAccount?): ProviderModelCatalogView =
-        ProviderModelCatalogView(
+    override fun listModels(account: ProviderAccount?): ProviderModelCatalogView {
+        // 没有账号不算「失败」：登录前本就不该有模型（与其它内置供应商一致）。
+        if (account == null) return ProviderModelCatalogView(emptyList(), fromFallback = false, error = "")
+        return ProviderModelCatalogView(
             MODELS.map { ProviderModel(id = it.first, name = it.second) },
             fromFallback = true,
             error = "",
         )
+    }
 
     override fun resolveModel(requested: String): String {
         val model = requested.trim().substringAfter('/').ifEmpty { requested.trim() }
