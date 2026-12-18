@@ -1,0 +1,382 @@
+name: 同步上游并发布 APK
+
+# fork 专用自动化（alarmedvine/Android-AI-gateway）：
+#   1) 定时（默认每小时）把上游 xibai6668/Android-AI-gateway 的 main 合并进本仓库 main；
+#   2) 合并后若 app/build.gradle.kts 的 versionName 还没有对应 Release，就用本仓库的
+#      keystore 构建 release APK 并发版（应用内更新读的就是本仓库的 releases/latest）。
+#
+# 两个 fork 独有提交（上游不存在的文件/行，合并时不会冲突）：
+#   - .github/workflows/sync-release.yml（本文件）
+#   - core/.../update/UpdateSource.kt 的更新源指向 alarmedvine（见下方「更新源」步骤注释）
+# 唯一已知的可冲突点：上游若改到 UpdateSource.kt 的同一行，下面会按「取上游 + 重写回 fork
+# 地址」自动化解；若上游把地址格式整体换掉，则直接失败并开 issue，绝不静默发出跨签名包。
+# 另一条硬限制：GITHUB_TOKEN 没有 workflows 权限（官方可用权限清单里没有这一项），所以上游
+# 对 .github/workflows/** 的任何改动都会让 push 被拒 —— 合并后该目录一律回退到 fork 版本。
+on:
+  schedule:
+    - cron: '17 * * * *'   # 每小时一次（UTC，避开整点），并按需在仓库设置里关闭
+  workflow_dispatch:
+    inputs:
+      force_release:
+        description: '即使当前版本已发过也重新构建并发版'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: xibai6668/Android-AI-gateway
+  FORK_REPO: alarmedvine/Android-AI-gateway
+  UPDATE_SOURCE: core/src/main/kotlin/dev/aigw/core/update/UpdateSource.kt
+
+jobs:
+  sync:
+    name: 同步上游
+    runs-on: ubuntu-latest
+    outputs:
+      base_sha: ${{ steps.base.outputs.sha }}
+      head_sha: ${{ steps.head.outputs.head }}
+      version: ${{ steps.decide.outputs.version }}
+      need_release: ${{ steps.decide.outputs.need_release }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: 记录合并前的 main
+        id: base
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+
+      - name: 合并上游 main
+        id: merge
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream main
+
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "上游没有新提交，本地 $(git rev-parse --short HEAD) 已包含 upstream/main"
+            echo "merged=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 已知可自动化解的冲突只有三类，其余一律失败交人工：
+          #   ① app/build.gradle.kts 的 versionCode/versionName —— fork 有自己的发布序列
+          #      （235→238 / 2.38.5→2.38.8），上游从同一基线继续写（235 / 2.38.5），
+          #      两边必然撞同一行。语义上不冲突：fork 的版本号代表 fork 的发版序列，
+          #      保留 fork 侧。脚本会逐块校验 ours/theirs 除了版本号/注释/空行没有别的内容，
+          #      混进依赖或 SDK 版本就判不可化解（宁严勿宽，绝不吃掉上游的真实改动）。
+          #   ② UpdateSource.kt —— 取上游内容再把仓库地址改回 fork。
+          #   ③ .github/workflows/** —— 取 fork 版本（该目录下面本来就要整块回退）。
+          GRADLE=app/build.gradle.kts
+          if git merge --no-ff --no-edit upstream/main; then
+            echo "merged=true" >> "$GITHUB_OUTPUT"
+          else
+            CONFLICTS="$(git diff --name-only --diff-filter=U)"
+            echo "冲突文件：${CONFLICTS}"
+            BASE_SHA_EARLY="${{ steps.base.outputs.sha }}"
+            RESOLVED=""
+            for f in ${CONFLICTS}; do
+              case "${f}" in
+                .github/workflows/*)
+                  if git cat-file -e "${BASE_SHA_EARLY}:${f}" 2>/dev/null; then
+                    git checkout "${BASE_SHA_EARLY}" -- "${f}"
+                  else
+                    git rm -q -f -- "${f}"
+                  fi
+                  RESOLVED="${RESOLVED} ${f}"
+                  ;;
+                "${GRADLE}")
+                  if python3 .github/ci/resolve_version_conflict.py "${f}"; then
+                    git add -- "${f}"
+                    RESOLVED="${RESOLVED} ${f}"
+                  else
+                    echo "::error file=${f}::版本号冲突块里混了非版本内容，无法自动化解，需人工处理"
+                    git merge --abort || true
+                    exit 1
+                  fi
+                  ;;
+                "${UPDATE_SOURCE}")
+                  git checkout --theirs -- "${f}"
+                  sed -i "s#${UPSTREAM_REPO}#${FORK_REPO}#g" "${f}"
+                  if grep -q "${FORK_REPO}" "${f}" && ! grep -q "${UPSTREAM_REPO}" "${f}"; then
+                    git add -- "${f}"
+                    RESOLVED="${RESOLVED} ${f}"
+                  else
+                    echo "::error file=${f}::上游已改写更新源地址格式，无法自动重写，需人工处理"
+                    git merge --abort || true
+                    exit 1
+                  fi
+                  ;;
+                *)
+                  echo "::error file=${f}::上游合并出现非预期冲突，需人工处理"
+                  git merge --abort || true
+                  exit 1
+                  ;;
+              esac
+            done
+            git commit --no-edit
+            echo "merged=true(resolved:${RESOLVED})" >> "$GITHUB_OUTPUT"
+          fi
+
+          # 上游版本号若追平或超过 fork 的序列，说明两边编号撞上了：保留 fork 侧虽然合法
+          # （用户装的是 fork 的包），但意味着 fork 需要重新规划编号，这里只报警不阻塞。
+          UP_CODE="$(git show upstream/main:"${GRADLE}" | grep -m1 'versionCode' | sed -E 's/[^0-9]//g' || true)"
+          OUR_CODE="$(grep -m1 'versionCode' "${GRADLE}" | sed -E 's/[^0-9]//g' || true)"
+          if [ -n "${UP_CODE}" ] && [ -n "${OUR_CODE}" ] && [ "${UP_CODE}" -ge "${OUR_CODE}" ]; then
+            echo "::warning::上游 versionCode ${UP_CODE} 已追平/超过 fork 的 ${OUR_CODE}，fork 需要重新规划版本号序列"
+          fi
+
+          # GITHUB_TOKEN 没有 workflows 权限（官方「可用权限清单」里根本没有 workflows 这一项），
+          # 一旦上游改动 .github/workflows/*** 下的任何文件，push 就会被
+          # "refusing to allow a GitHub App to create or update workflow ... without `workflows` permission" 直接拒绝。
+          # 本 fork 的发版流水线完全由本文件驱动，上游 workflow 的改动对 fork 没有意义，
+          # 因此把该目录整块回退到合并前的状态：推送的树里 workflow 与远端 main 逐字节一致 → 不再触发该限制。
+          BASE_SHA="${{ steps.base.outputs.sha }}"
+          if ! git diff --quiet "${BASE_SHA}" -- .github/workflows; then
+            echo "上游改动了 .github/workflows，回退到 fork 版本（GITHUB_TOKEN 无权推送 workflow 变更）："
+            git --no-pager diff --stat "${BASE_SHA}" -- .github/workflows
+            # 先清空再取回：checkout 只会覆盖/新增，删不掉上游**新增**的 workflow 文件。
+            git rm -r -q --ignore-unmatch -- .github/workflows
+            git checkout "${BASE_SHA}" -- .github/workflows
+            git commit --amend --no-edit
+          fi
+          # 自证：回退后工作树里的 workflow 必须与合并前逐字节一致，否则不带 workflows 权限的推送必然失败。
+          if ! git diff --quiet "${BASE_SHA}" -- .github/workflows; then
+            echo "::error::.github/workflows 回退失败，推送会被 GitHub 拒绝"
+            exit 1
+          fi
+
+          # 兜底断言：合并后源码里的更新源必须指回本 fork，否则应用内更新会去下上游的包
+          #（签名不同 → 安装必然失败，用户只看到「应用未安装」）。
+          # 上游若改了 UpdateSource.kt 但没和 fork 的改动撞行，merge 会静默取上游值（无冲突）——
+          # 这时自动改写回 fork 地址并 amend；改不成就失败，绝不静默推出去。
+          if grep -q 'xibai6668/Android-AI-gateway' "${UPDATE_SOURCE}"; then
+            echo "合并后更新源指向上游，自动改写回 ${FORK_REPO}"
+            sed -i "s#xibai6668/Android-AI-gateway#${FORK_REPO}#g" "${UPDATE_SOURCE}"
+            if grep -q 'xibai6668/Android-AI-gateway' "${UPDATE_SOURCE}" ||
+               ! grep -q "${FORK_REPO}" "${UPDATE_SOURCE}"; then
+              echo "::error file=${UPDATE_SOURCE}::上游已改写更新源地址格式，无法自动重写，需人工处理"
+              exit 1
+            fi
+            git add -- "${UPDATE_SOURCE}"
+            git commit --amend --no-edit
+          fi
+          if ! grep -q "${FORK_REPO}" "${UPDATE_SOURCE}"; then
+            echo "::error file=${UPDATE_SOURCE}::更新源未指向本 fork，拒绝推送"
+            exit 1
+          fi
+
+          git push origin HEAD:main
+          git --no-pager log --oneline -10
+
+      - name: 记录合并后的 main
+        id: head
+        run: echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: 判定是否需要发版
+        id: decide
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="$(grep -m1 'versionName' app/build.gradle.kts | sed -E 's/.*"(.*)".*/\1/')"
+          CODE="$(grep -m1 'versionCode' app/build.gradle.kts | sed -E 's/[^0-9]//g')"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "当前源码版本：v${VERSION}（versionCode ${CODE}）"
+
+          if [ "${{ inputs.force_release }}" = "true" ]; then
+            echo "手动要求强制重建 → 发版"
+            echo "need_release=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if gh api "repos/${FORK_REPO}/releases/tags/v${VERSION}" >/dev/null 2>&1; then
+            echo "v${VERSION} 已发过 → 只同步，不发版"
+            echo "need_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "v${VERSION} 尚未发版 → 构建并发布"
+            echo "need_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # 这一步曾经「成功」却什么都没发出去：gh 在 runner 里按 git remote 解析仓库，
+      # 而合并步骤 `git remote add upstream` 后 upstream 的 URL 以 .git 结尾、
+      # 排序也排在 origin 之后，gh 解析到了**上游**仓库 → 对上游没有 issues 写权限 →
+      # `GraphQL: Resource not accessible by integration (createIssue)`；
+      # 后面又挂了 `|| true`，于是步骤 exit 0、告警一次都没发出（11-30～12-01 连续三次）。
+      # 修法：所有 gh 调用显式带 --repo ${FORK_REPO}；失败不再静默吞掉。
+      - name: 失败时开 issue 提醒
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uo pipefail
+          TITLE="上游自动同步失败（$(date -u +%Y-%m-%d)）"
+          OPEN="$(gh issue list --repo "${FORK_REPO}" --state open \
+                    --search "in:title 上游自动同步失败" --json number --jq 'length' || echo ERR)"
+          if [ "${OPEN}" = "0" ]; then
+            gh issue create --repo "${FORK_REPO}" --title "$TITLE" \
+              --body "自动同步上游或判定发版时失败，请查看运行日志：${{ github.server_url }}/${FORK_REPO}/actions/runs/${{ github.run_id }}" \
+              || echo "::warning::同步失败，但 issue 也建不出来（见上方 gh 报错），请手动查看本次 run"
+          else
+            echo "已有未关闭的同步失败 issue（count=${OPEN}），跳过创建"
+          fi
+
+  release:
+    name: 构建并发布 v${{ needs.sync.outputs.version }}
+    needs: sync
+    if: needs.sync.outputs.need_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v4
+        with:
+          # 跟随 app/build.gradle.kts 的 compileSdk/buildToolsVersion；上游升级 AGP 时只改这里
+          packages: 'platform-tools platforms;android-37.0 build-tools;36.0.0'
+
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          # 跟随仓库里的 gradle-wrapper.properties（9.9.1），不再写死版本：
+          # 上游升级 AGP 会同时升 wrapper，写死会让同步构建在 AGP 版本检查阶段直接失败
+          gradle-version: 'wrapper'
+
+      - name: 还原 release keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: echo "$KEYSTORE_BASE64" | base64 -d > "$GITHUB_WORKSPACE/release.keystore"
+
+      - name: 生成 keystore.properties
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          cat > keystore.properties <<EOF
+          storeFile=$GITHUB_WORKSPACE/release.keystore
+          storePassword=$KEYSTORE_PASSWORD
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASSWORD
+          EOF
+
+      - name: 校验更新源指向本 fork
+        run: |
+          set -euo pipefail
+          grep -n 'alarmedvine/Android-AI-gateway' "${UPDATE_SOURCE}"
+          if grep -q 'xibai6668/Android-AI-gateway' "${UPDATE_SOURCE}"; then
+            echo "::error::更新源指向上游，构建出来的包会去下载异构签名的 APK"
+            exit 1
+          fi
+
+      - name: 单元测试
+        run: gradle :core:test --console=plain
+
+      - name: 打包 release
+        run: gradle :app:assembleRelease --console=plain
+
+      - name: 产物验真（dex 里的更新源）
+        run: |
+          set -euo pipefail
+          APK=app/build/outputs/apk/release/app-release.apk
+          unzip -p "$APK" 'classes*.dex' > /tmp/all.dex
+          if ! grep -aq 'repos/alarmedvine/Android-AI-gateway/releases/latest' /tmp/all.dex; then
+            echo "::error::APK 内找不到 fork 更新源，产物不可用于应用内更新"
+            exit 1
+          fi
+          if grep -aq 'repos/xibai6668/Android-AI-gateway/releases/latest' /tmp/all.dex; then
+            echo "::error::APK 内仍含上游更新源"
+            exit 1
+          fi
+          echo "dex 更新源校验通过"
+
+      - name: 重命名产物
+        run: cp app/build/outputs/apk/release/app-release.apk "ai-gateway-${{ needs.sync.outputs.version }}-release.apk"
+
+      - name: 生成更新日志
+        id: changelog
+        env:
+          BASE: ${{ needs.sync.outputs.base_sha }}
+          TARGET: ${{ needs.sync.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          # 用合并提交（TARGET）而不是 HEAD 作为上界：release job 的 checkout 可能比合并提交新。
+          LOG="$(git log "${BASE}..${TARGET}" --no-merges --pretty='- %s' -- app core || true)"
+          [ -n "$LOG" ] || LOG="- 无应用相关变化"
+          {
+            echo "body<<CHANGELOG_EOF"
+            echo "## 更新内容（${{ needs.sync.outputs.version }}）"
+            echo ""
+            echo "$LOG"
+            echo ""
+            echo "> 本包由 fork 自动构建，签名与上游不同：不能覆盖安装上游的包（需先卸载），"
+            echo "> 应用内更新已指向本仓库的 Release。"
+            echo "CHANGELOG_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      # GITHUB_TOKEN 的两个权限边界（2026-11-13 实测，勿再踩）：
+      #   ①不能推送 .github/workflows 下的变更 → 由 sync job 回退该目录解决；
+      #   ②带 target_commitish=<commit sha> 建 Release 会 403（"Resource not accessible by
+      #     integration"），target_commitish=main 或省略则 201。所以这里**不用** softprops 的
+      #     target_commitish（它总带），改为：先用 GITHUB_TOKEN 打 tag（tag 指向合并提交，
+      #     指向权在 tag 上），再用 tag_name 建 Release（省略 target_commitish）。
+      - name: 打 tag（指向合并提交）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: v${{ needs.sync.outputs.version }}
+          TARGET: ${{ needs.sync.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "tag ${TAG} 已存在，指向 $(git rev-list -n1 "${TAG}")"
+          else
+            git tag "${TAG}" "${TARGET}"
+            git push origin "refs/tags/${TAG}"
+          fi
+
+      - name: 创建 Release 并上传 APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.sync.outputs.version }}
+          name: v${{ needs.sync.outputs.version }}
+          body: ${{ steps.changelog.outputs.body }}
+          files: ai-gateway-${{ needs.sync.outputs.version }}-release.apk
+
+      # 同步 job 的成功不等于发出包：构建/测试/上传任何一步红都只体现在 run 列表里，
+      # 2026-11-22 的工具链破坏就是这样静默失败了一整天（直到用户发现版本没更新）。
+      # 这里补一条与同步失败同形的 issue 提醒，失败必须有留痕。
+      # 与上面同步 job 的同名步骤一样：gh 必须显式带 --repo，否则会解析到 upstream。
+      - name: 失败时开 issue 提醒（构建/发版）
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uo pipefail
+          TITLE="自动构建/发版失败（$(date -u +%Y-%m-%d) v${{ needs.sync.outputs.version }}）"
+          OPEN="$(gh issue list --repo "${FORK_REPO}" --state open \
+                    --search "in:title 自动构建/发版失败" --json number --jq 'length' || echo ERR)"
+          if [ "${OPEN}" = "0" ]; then
+            gh issue create --repo "${FORK_REPO}" --title "$TITLE" \
+              --body "同步已合并，但构建或发版失败（v${{ needs.sync.outputs.version }} 未发布），请查看运行日志：${{ github.server_url }}/${FORK_REPO}/actions/runs/${{ github.run_id }}" \
+              || echo "::warning::构建失败，但 issue 也建不出来（见上方 gh 报错），请手动查看本次 run"
+          else
+            echo "已有未关闭的构建失败 issue（count=${OPEN}），跳过创建"
+          fi
