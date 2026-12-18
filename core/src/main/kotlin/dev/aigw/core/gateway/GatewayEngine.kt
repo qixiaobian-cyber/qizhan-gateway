@@ -1637,17 +1637,23 @@ class GatewayEngine(
     /**
      * 同步刷新快照。
      *
-     * 全部供应商都失败时保留旧快照：拿空列表盖掉上一次的好数据，客户端会以为模型全没了。
-     * 「所有供应商都正常返回、只是确实一个模型都没有」（例如都未登录）不算失败，照常写入。
+     * 本轮失败的供应商保留上次快照里属于它的旧条目：拿空结果盖掉上一次的好数据，客户端会以为
+     * 这些供应商的模型全没了。「所有供应商都正常返回、只是确实一个模型都没有」（例如都未登录）
+     * 不算失败，照常写入。
      */
     private fun refreshModelsSnapshot(): List<RoutedModel> {
         val catalog = modelsStreaming(totalTimeoutSeconds = MODELS_HTTP_BUDGET_SECONDS) { }
         val previous = modelsSnapshot
-        val keepPrevious = catalog.models.isEmpty() && catalog.failures.isNotEmpty() && previous != null
-        if (keepPrevious) {
-            logWarn("模型目录全部拉取失败，保留上次快照（${catalog.failures.size} 家：${catalog.failures.keys}）")
+        // 只回填「本轮失败且没给出任何模型」的供应商：成功返回的以新结果为准；
+        // fallback 场景下 chunk 可能既有 models 又有 error，那种不能重复回填。
+        val providersWithModels = catalog.models.mapTo(HashSet()) { it.providerId }
+        val retained = if (previous != null && catalog.failures.isNotEmpty()) {
+            previous.filter { it.providerId in catalog.failures.keys && it.providerId !in providersWithModels }
+        } else emptyList()
+        if (retained.isNotEmpty()) {
+            logWarn("模型目录部分拉取失败，保留上次快照：${catalog.failures.keys}")
         }
-        val fresh = if (keepPrevious) previous else catalog.models
+        val fresh = catalog.models + retained
         modelsSnapshot = fresh
         modelsSnapshotAt = now()
         return fresh

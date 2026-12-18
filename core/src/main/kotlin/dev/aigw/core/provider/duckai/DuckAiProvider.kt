@@ -74,8 +74,6 @@ class DuckAiProvider(
             ?: JsonObject()
 
     override fun listModels(account: ProviderAccount?): ProviderModelCatalogView {
-        // 没有账号不算「失败」：登录前本就不该有模型（与其它内置供应商一致）。
-        if (account == null) return ProviderModelCatalogView(emptyList(), fromFallback = false, error = "")
         val cached = modelCache.get()
         val now = nowMillis()
         if (cached != null && now - cached.at < MODEL_CACHE_TTL_MS) {

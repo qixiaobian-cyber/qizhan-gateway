@@ -77,6 +77,8 @@ enum class ProviderGroup(val label: String) {
         private val ALWAYS_VISIBLE_IDS = setOf(
             "zen-free",   // OpenCode Zen 免费层，无需凭证
             "duckai",     // Duck.ai 可匿名使用
+            "mirai",      // Mirai 游客登录
+            "onesearch",  // AI 反代网关，自签 JWT
         )
 
         /**

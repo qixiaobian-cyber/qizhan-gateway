@@ -41,15 +41,13 @@ class OneSearchProvider(
         return ProviderAccount(id, "onesearch", "AI 反代网关", secret.toString())
     }
 
-    override fun listModels(account: ProviderAccount?): ProviderModelCatalogView {
-        // 没有账号不算「失败」：登录前本就不该有模型（与其它内置供应商一致）。
-        if (account == null) return ProviderModelCatalogView(emptyList(), fromFallback = false, error = "")
-        return ProviderModelCatalogView(
+    // 随便填即可用：无账号也返回静态模型表（模型页默认展示，带「随便填即可」提示）。
+    override fun listModels(account: ProviderAccount?): ProviderModelCatalogView =
+        ProviderModelCatalogView(
             MODELS.map { ProviderModel(id = it.first, name = it.second) },
             fromFallback = true,
             error = "",
         )
-    }
 
     override fun resolveModel(requested: String): String {
         val model = requested.trim().substringAfter('/').ifEmpty { requested.trim() }
