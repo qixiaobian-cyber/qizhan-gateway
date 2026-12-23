@@ -200,6 +200,10 @@ class CodeBuddyProvider internal constructor(
     override fun classify(status: Int, body: String): UpstreamError {
         val message = extractMessage(body)
         val kind = when {
+            // 403 不全是凭证问题：上游对「该模型未对当前用户类型开放」也回 403（code 11158，
+            // 如 personal_free_user 调 hy3）。判成 SESSION_DEAD 会硬禁用账号，
+            // 于是一个买不起的模型能把整家供应商的账号全踢下线——必须按模型级冷却处理。
+            (status == 401 || status == 403) && isModelNotAllowed(body) -> ErrorKind.MODEL_LIMIT
             // 401/403 是凭证失效：必须判 SESSION_DEAD，网关才会禁用该账号并换家。
             // 落到下面的 400..499 → CLIENT 的话会被当作客户端错误早返回，
             // 死账号被反复选中、用户持续收到「请求被上游拒绝」。其余五家都这么映射。
@@ -1501,6 +1505,18 @@ class CodeBuddyProvider internal constructor(
     private fun matchesSessionDead(body: String): Boolean =
         SESSION_DEAD_MARKERS.any { body.contains(it) }
 
+    /**
+     * 403 是「模型未对该用户类型开放」而不是「凭证失效」。
+     *
+     * 上游对免费号调用未授权模型回 `{"code":11158,"msg":"model [x] is not allowed for user type [y]"}`，
+     * 与真正的 401 共用一个状态码，只能靠业务码/文案区分。
+     */
+    private fun isModelNotAllowed(body: String): Boolean {
+        if (businessCode(body) == CODE_MODEL_NOT_ALLOWED) return true
+        val lower = body.lowercase()
+        return lower.contains("is not allowed for user type") || lower.contains("model not allowed")
+    }
+
     private data class Credential(
         val accessToken: String,
         val refreshToken: String,
@@ -1521,6 +1537,9 @@ class CodeBuddyProvider internal constructor(
 
         /** 业务码：该模型已超限（换号无用，换模型立刻可用）。 */
         const val CODE_MODEL_LIMITED = 6004L
+
+        /** 业务码：该模型未对当前用户类型开放（403 伪装成凭证错误）。 */
+        const val CODE_MODEL_NOT_ALLOWED = 11158L
 
         /** 刷新失败后的冷却秒数：期间不再重打上游刷新端点。 */
         const val REFRESH_COOLDOWN_SECONDS = 60L

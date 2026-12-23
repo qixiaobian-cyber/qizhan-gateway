@@ -297,6 +297,16 @@ class GatewayEngine(
 
     private val modelsSnapshotRefreshing = AtomicBoolean(false)
 
+    /**
+     * 快照同步刷新互斥锁。
+     *
+     * 首次无快照或 TTL 刚过期时，多个并发请求会同时进来；不加锁它们会各自拉一轮，
+     * 谁先写完谁覆盖`modelsSnapshot`——某家供应商这次只出了部分模型（区域型拉取
+     * 时其中一个区域超时/失败）就会把上一份完整快照冲成残缺的，`/v1/models` 的
+     * 条目数随之上下跳。只允许一个线程拉，其余复用结果。
+     */
+    private val modelsSnapshotLock = Any()
+
     /** 供 HTTP 层复用同一套后台线程池与定时器。 */
     internal fun ioExecutor(): ThreadPoolExecutor = ioPool
 
@@ -1631,7 +1641,15 @@ class GatewayEngine(
             if (now() - modelsSnapshotAt >= MODELS_SNAPSHOT_TTL_MILLIS) refreshModelsSnapshotInBackground()
             return snapshot
         }
-        return refreshModelsSnapshot()
+        return refreshModelsSnapshotLocked()
+    }
+
+    /** 串行化同步刷新：拿锁后再看一次快照，别人已经填好就直接用。 */
+    private fun refreshModelsSnapshotLocked(): List<RoutedModel> {
+        synchronized(modelsSnapshotLock) {
+            modelsSnapshot?.let { return it }
+            return refreshModelsSnapshot()
+        }
     }
 
     /**
@@ -2157,6 +2175,7 @@ class GatewayEngine(
             lower.startsWith("claude") && (lower.contains("thinking") || lower.contains("4-6") || lower.contains("sonnet") || lower.contains("opus")) -> "antigravity"
             lower.startsWith("doubao") || lower.startsWith("seed-") -> "trae"
             lower.startsWith("spark") || lower.contains("星火") -> "loomy"
+            lower.startsWith("muse") -> "muse"
             lower.startsWith("deepseek") || lower.startsWith("kimi") || lower.startsWith("minimax") || lower.startsWith("glm") || lower.startsWith("qwen") -> {
                 // 只认已启用且有账号的供应商，避免推导到一个被用户关掉的供应商
                 listOf("codebuddy", "trae").firstOrNull { providerSettings(it).enabled && pool.size(it) > 0 }

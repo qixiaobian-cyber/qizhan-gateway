@@ -11,4 +11,6 @@ data class LoomyModel(
     val attachment: Boolean = false,
     /** 输入模态里含音频（`modalities.input` 含 `audio`）；转写端点据此判定能否直接喂音频。 */
     val audio: Boolean = false,
+    /** 目录行里的 `type`（`chat` / `image` / `video`）：图像端点据此判断能否拿它出图。 */
+    val type: String = "chat",
 )

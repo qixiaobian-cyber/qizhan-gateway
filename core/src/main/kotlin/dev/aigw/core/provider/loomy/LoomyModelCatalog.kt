@@ -114,6 +114,7 @@ class LoomyModelCatalog(
                     toolCall = item.bool("tool_call") || capabilities?.bool("function_calling") == true,
                     attachment = item.bool("attachment") || hasImage,
                     audio = hasAudio,
+                    type = item.str("type").trim().ifEmpty { "chat" },
                 ),
             )
         }

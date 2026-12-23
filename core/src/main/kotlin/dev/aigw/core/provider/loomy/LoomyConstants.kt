@@ -37,6 +37,9 @@ object LoomyConstants {
 
     const val PATH_MODELS = "/api/v1/models"
     const val PATH_CHAT_COMPLETIONS = "/api/v1/chat/completions"
+
+    /** 图像生成。与对话同域，但**是 POST**，且只接受模型目录里 `type: "image"` 的模型。 */
+    const val PATH_IMAGE_GENERATIONS = "/api/v1/images/generations"
     const val PATH_POINTS_RECORDS = "/api/v1/points/records"
     const val PATH_POINTS_ACTIVATION = "/api/v1/points/activation"
     const val PATH_REDEMPTION_REDEEM = "/api/v1/points/redemption-codes/redeem"

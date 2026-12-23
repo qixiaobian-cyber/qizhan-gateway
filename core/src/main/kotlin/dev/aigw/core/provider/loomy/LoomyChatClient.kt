@@ -36,4 +36,35 @@ class LoomyChatClient(
         )
         return openStreamCall("$apiBase${LoomyConstants.PATH_CHAT_COMPLETIONS}", headers, body)
     }
+
+    /**
+     * 发起一次图像生成。
+     *
+     * 与对话不同，这里**不吃 SSE**：上游按普通 JSON 返回（`data[].url` 或 `data[].b64_json`）。
+     * 认证头与对话一致（`token` + `Authorization` 双写），缺少 `token` 会被判成 `100002`。
+     */
+    fun openImage(account: LoomyAccount, body: String): LoomyStreamCall {
+        val headers = mapOf(
+            "Accept" to "application/json",
+            "Content-Type" to "application/json",
+            "Authorization" to "Bearer ${account.session}",
+            LoomyConstants.TOKEN_HEADER to account.session,
+            LoomyConstants.TRACEPARENT_HEADER to LoomyTrace.newTraceparent(),
+            LoomyConstants.VERSION_HEADER to clientVersion,
+            LoomyConstants.INVOKE_ORIGIN_HEADER to "user",
+            LoomyConstants.CHAT_ID_HEADER to "chat-${LoomyTrace.newUuid()}",
+            LoomyConstants.MESSAGE_ID_HEADER to "msg-${LoomyTrace.newUuid()}",
+        )
+        return openStreamCall(
+            "$apiBase${LoomyConstants.PATH_IMAGE_GENERATIONS}",
+            headers,
+            body,
+            // 出图比对话慢得多（官方客户端实测可达数分钟），沿用对话的读超时会误判成网络失败
+            readTimeoutMs = IMAGE_READ_TIMEOUT_MS,
+        )
+    }
+
+    private companion object {
+        const val IMAGE_READ_TIMEOUT_MS = 300_000
+    }
 }

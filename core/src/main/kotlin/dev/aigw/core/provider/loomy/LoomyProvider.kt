@@ -12,6 +12,9 @@ import dev.aigw.core.provider.ChatCall
 import dev.aigw.core.provider.CreditInfo
 import dev.aigw.core.provider.ErrorKind
 import dev.aigw.core.provider.FailedChatCall
+import dev.aigw.core.provider.GeneratedImage
+import dev.aigw.core.provider.ImageGenerationRequest
+import dev.aigw.core.provider.ImageGenerationResult
 import dev.aigw.core.provider.isStreamingBody
 import dev.aigw.core.provider.MediaCall
 import dev.aigw.core.provider.OpenAiSseAggregator
@@ -147,6 +150,76 @@ class LoomyProvider(
         val kind = LoomyErrors.fromStatus(status, body)
         val exception = LoomyApiException(status, kind, body, LoomyErrors.extractCode(body))
         return UpstreamError(kind.toErrorKind(), exception.message ?: "上游错误")
+    }
+
+    // ------------------------------------------------------------------ 图像生成
+
+    /**
+     * Loomy 的图像模型（目录里 `type: "image"`）不在对话通道里出图，而是走
+     * `POST /api/v1/images/generations`（与对话同域、同样双写 session，但**非 SSE**）。
+     *
+     * 声明为 true 后，`/v1/images/generations` 才会把 `loomy/xxx` 路由到这里。
+     */
+    override val supportsImageGeneration: Boolean get() = true
+
+    override fun generateImage(
+        account: ProviderAccount,
+        request: ImageGenerationRequest,
+    ): MediaCall<ImageGenerationResult> {
+        val loomy = parseOrNull(account) ?: return MediaCall.Failure(401, "账号凭证无法解析")
+        val model = resolveModel(request.model)
+        val prompt = request.prompt.trim()
+        if (prompt.isEmpty()) return MediaCall.Failure(400, "提示词为空")
+
+        // 目录里明确标了 type 的，非 image 模型直接拒；拉不到目录时放行，交给上游判定。
+        val entry = catalog.models(loomy.session).firstOrNull { it.id.equals(model, ignoreCase = true) }
+        if (entry != null && entry.type != "image") {
+            return MediaCall.Failure(400, "模型 $model 不是图像模型（type=${entry.type}），请换 type=image 的模型")
+        }
+
+        val body = JsonObject().apply {
+            addProperty("model", model)
+            addProperty("prompt", prompt)
+            if (request.n > 1) addProperty("n", request.n)
+            if (request.size.isNotBlank()) addProperty("size", request.size)
+        }.toString()
+
+        val call = try {
+            chatClient.openImage(loomy, body)
+        } catch (e: LoomyApiException) {
+            return MediaCall.Failure(e.status, e.body)
+        }
+        if (call.status !in 200..299) {
+            val errorBody = call.errorBody
+            call.close()
+            return MediaCall.Failure(call.status, errorBody)
+        }
+        val text = try {
+            call.stream?.use { it.readBytes().toString(Charsets.UTF_8) }.orEmpty()
+        } catch (e: Exception) {
+            return MediaCall.Failure(0, e.message ?: "读取上游响应失败")
+        } finally {
+            call.close()
+        }
+
+        // 上游对权限/额度不足可能回 HTTP 200 + 业务错误码，不能当成功
+        val code = LoomyErrors.extractCode(text)
+        if (code.isNotEmpty() && code != LoomyConstants.CODE_OK) {
+            return MediaCall.Failure(200, text.take(500))
+        }
+        val obj = runCatching { JsonParser.parseString(text).asJsonObject }.getOrNull()
+            ?: return MediaCall.Failure(502, "上游返回的不是合法 JSON")
+        val data = obj.arrayOrNull("data") ?: return MediaCall.Failure(502, "上游未返回图片数组")
+        val images = data.mapNotNull { element ->
+            val row = runCatching { element.asJsonObject }.getOrNull() ?: return@mapNotNull null
+            val url = row.stringOrNull("url").orEmpty()
+            val b64 = row.stringOrNull("b64_json").orEmpty()
+            val revised = row.stringOrNull("revised_prompt").orEmpty()
+            if (url.isEmpty() && b64.isEmpty()) return@mapNotNull null
+            GeneratedImage(b64Json = b64, url = url, revisedPrompt = revised)
+        }
+        if (images.isEmpty()) return MediaCall.Failure(502, "上游未返回可用图片")
+        return MediaCall.Success(ImageGenerationResult(images))
     }
 
     /**

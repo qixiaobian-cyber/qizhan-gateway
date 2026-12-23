@@ -517,9 +517,14 @@ class RaccoonProvider(
                     id = modelId,
                     name = item.firstString("display_name", "displayName", "title", "name", "model_name")
                         .ifEmpty { modelId },
+                    // 小浣熊把上下文长度放在 params 里（params.context_window），顶层没有；
+                    // 只查顶层会让所有模型都取不到值，客户端回落成 128K 默认值。
                     contextWindow = item.firstLong(
                         "context_window", "contextWindow", "max_input_tokens", "maxInputTokens", "max_context",
-                    ),
+                    ).takeIf { it > 0 } ?: (item.get("params")?.takeIf { it.isJsonObject }
+                        ?.asJsonObject?.firstLong(
+                            "context_window", "contextWindow", "max_input_tokens", "maxInputTokens",
+                        ) ?: 0L),
                 ),
             )
         }

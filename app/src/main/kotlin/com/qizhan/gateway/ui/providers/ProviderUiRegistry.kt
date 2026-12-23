@@ -83,6 +83,12 @@ object ProviderUiRegistry {
             hint = "粘贴 cookie 串",
             accent = Color(0xFF1E6FD9),
         ),
+        PasteProviderUi(
+            id = "muse", title = "Muse",
+            blurb = "Muse（muse.ai）via 自建 muse2api 服务",
+            hint = "粘贴自建 muse2api 的服务地址与 API Key，如：http://192.168.1.5:18610 m2a_…（空白 / 换行 / | 分隔都可以）",
+            accent = Color(0xFF6A5ACD),
+        ),
     ).associateBy { it.id }
 
     private val customCache = ConcurrentHashMap<String, ProviderUi>()

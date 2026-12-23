@@ -50,6 +50,18 @@ class ModelCooldownTrackerTest {
     }
 
     @Test
+    fun `区域独立冷却`() {
+        tracker.markCooling("codebuddy", "deepseek-v4.1-flash", 600_000L, region = "cn")
+        assertTrue(tracker.isCooling("codebuddy", "deepseek-v4.1-flash", region = "cn"))
+        // 同供应商、同名模型的另一个区域不能被连带封掉
+        assertFalse(tracker.isCooling("codebuddy", "deepseek-v4.1-flash", region = "global"))
+        // 不带区域的查询是另一条键，互不影响
+        assertFalse(tracker.isCooling("codebuddy", "deepseek-v4.1-flash"))
+        tracker.clear("codebuddy", "deepseek-v4.1-flash", region = "cn")
+        assertFalse(tracker.isCooling("codebuddy", "deepseek-v4.1-flash", region = "cn"))
+    }
+
+    @Test
     fun `快照只列出仍在冷却中的条目`() {
         tracker.markCooling("a", "m1", 60_000L)
         tracker.markCooling("b", "m2", 10_000L)

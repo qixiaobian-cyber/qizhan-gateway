@@ -136,13 +136,21 @@ object LoomyErrors {
         return obj.str("code")
     }
 
-    /** 从响应体里取可读的错误消息：`desc` / `message` / `msg` / `error`。 */
+    /** 从响应体里取可读的错误消息：`desc` / `message` / `msg` / `error`（含 OpenAI 风格的 `error.message`）。 */
     fun extractMessage(body: String): String {
         if (body.isEmpty()) return ""
         val obj = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull() ?: return body.take(300)
         for (key in listOf("desc", "message", "msg", "error")) {
             val v = obj.str(key)
             if (v.isNotEmpty()) return v
+        }
+        // OpenAI 风格错误：`{"error":{"message":"..."}}`，顶层 error 是对象不是字符串
+        val error = obj.objOrNull("error")
+        if (error != null) {
+            for (key in listOf("message", "msg", "desc")) {
+                val v = error.str(key)
+                if (v.isNotEmpty()) return v
+            }
         }
         val data = obj.objOrNull("data")
         if (data != null) {

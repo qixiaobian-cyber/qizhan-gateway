@@ -532,7 +532,7 @@ class GatewayHttpServer(
 
             // 1c. 模型级冷却：该 (供应商, 模型) 刚被判为「模型不可用」（如 6004/1005），
             // 换号必然再撞同一道墙，直接转下一候选供应商。
-            if (engine.modelCooldownOf().isCooling(providerId, resolvedModel)) {
+            if (engine.modelCooldownOf().isCooling(providerId, resolvedModel, currentRoute.region)) {
                 val skipReason = "$providerId/$resolvedModel(模型级冷却中，直接跳过)"
                 log("模型 [$resolvedModel] 在 [$providerId] 处于模型级冷却中，跳过此候选...")
                 routeErrors.add(skipReason)
@@ -737,7 +737,7 @@ class GatewayHttpServer(
                     // 且它不代表供应商故障）。直接跳出账号循环转下一候选供应商。
                     if (failure.kind == ErrorKind.MODEL_LIMIT) {
                         val cooldownMs = failoverCfg.modelCooldown.cooldownMs
-                        engine.modelCooldownOf().markCooling(currentRoute.providerId, resolvedModel, cooldownMs)
+                        engine.modelCooldownOf().markCooling(currentRoute.providerId, resolvedModel, cooldownMs, currentRoute.region)
                         log("模型级不可用，冷却 $cooldownMs ms（${currentRoute.providerId}/$resolvedModel）：${failure.message}")
                         providerLastError = failure.message
                         lastHttpStatus = call.status
@@ -826,7 +826,7 @@ class GatewayHttpServer(
                     // 不换号、不计熔断，直接转下一候选供应商。
                     if (error.kind == ErrorKind.MODEL_LIMIT) {
                         val cooldownMs = failoverCfg.modelCooldown.cooldownMs
-                        engine.modelCooldownOf().markCooling(currentRoute.providerId, resolvedModel, cooldownMs)
+                        engine.modelCooldownOf().markCooling(currentRoute.providerId, resolvedModel, cooldownMs, currentRoute.region)
                         log("模型级不可用，冷却 $cooldownMs ms（${currentRoute.providerId}/$resolvedModel）：${error.message}")
                         providerLastError = error.message
                         lastHttpStatus = call.status
@@ -868,7 +868,7 @@ class GatewayHttpServer(
                 // 成功链路：记录熔断器成功与度量指标，模型统一归一化为客户端请求的名称
                 cb.recordSuccess()
                 modelBreaker.recordSuccess()
-                engine.modelCooldownOf().clear(currentRoute.providerId, resolvedModel)
+                engine.modelCooldownOf().clear(currentRoute.providerId, resolvedModel, currentRoute.region)
                 engine.pool.clearCooldown(currentRoute.providerId, account.uid)
                 pMetrics.record(true, System.currentTimeMillis() - attemptStart)
                 val transparentModel = requestedModel

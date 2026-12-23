@@ -18,6 +18,7 @@ import dev.aigw.core.provider.zenfree.ZenFreeProvider
 import dev.aigw.core.provider.duckai.DuckAiProvider
 import dev.aigw.core.provider.zhipu.ZhipuProvider
 import dev.aigw.core.provider.marvis.MarvisProvider
+import dev.aigw.core.provider.muse.MuseProvider
 
 import dev.aigw.core.provider.trae.TraeVersion
 
@@ -99,4 +100,5 @@ internal fun registerBuiltinProviders(engine: GatewayEngine) {
     registry.register(DuckAiProvider(nowMillis = { engine.now() }))
     registry.register(ZhipuProvider(nowMillis = { engine.now() }))
     registry.register(MarvisProvider(nowMillis = { engine.now() }))
+    registry.register(MuseProvider(nowMillis = { engine.now() }))
 }

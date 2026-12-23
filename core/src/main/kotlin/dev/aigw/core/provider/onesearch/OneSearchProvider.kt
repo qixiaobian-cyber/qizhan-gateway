@@ -61,11 +61,11 @@ class OneSearchProvider(
     override fun openChat(account: ProviderAccount, openAiBody: String): ChatCall {
         val streaming = isStreamingBody(openAiBody)
         val model = resolveModel(requestedModelOf(openAiBody))
-        val question = questionOf(openAiBody)
-        if (question.isEmpty()) return FailedChatCall(400, "没有可发送的用户消息")
+        val messages = buildMessages(openAiBody)
+        if (messages.size() == 0) return FailedChatCall(400, "没有可发送的消息")
 
         val text = try {
-            askOnce(question, model)
+            askOnce(messages.toString(), model)
         } catch (e: Exception) {
             return FailedChatCall(502, e.message ?: "对话失败")
         }
@@ -81,19 +81,97 @@ class OneSearchProvider(
         }
     }
 
-    private fun askOnce(question: String, model: String): String {
-        val body = JsonObject().apply {
-            add("messages", JsonArray().apply {
-                add(JsonObject().apply {
-                    addProperty("role", "user")
-                    add("content", JsonArray().apply {
-                        add(JsonObject().apply {
-                            addProperty("type", "text")
-                            addProperty("text", question)
-                        })
-                    })
-                })
+    /**
+     * 把客户端的 OpenAI `messages` 转成上游接受的形态。
+     *
+     * 上游只认 `user` / `assistant` 两种角色，且 `content` 必须是 `[{type:text,text:...}]`。
+     * `system` 不能单独发，折成前缀拼在**下一条**消息前面；`assistant` 照发（上游支持多轮）；
+     * 末尾没带走的 `system` / `tool` 结果会作为一条额外的 user 补发。
+     * 原先只取最后一条 user 消息，导致多轮上下文与 system 提示全部丢失。
+     */
+    private fun buildMessages(openAiBody: String): JsonArray {
+        val out = JsonArray()
+        val body = runCatching { JsonParser.parseString(openAiBody).asJsonObject }.getOrNull() ?: return out
+        val messages = body.getAsJsonArray("messages") ?: return out
+        val pending = StringBuilder()
+        var hasUser = false
+        for (element in messages) {
+            val msg = runCatching { element.asJsonObject }.getOrNull() ?: continue
+            val role = msg.stringOrNull("role") ?: "user"
+            val content = contentText(msg)
+            when (role) {
+                "system", "developer" -> pending.append("[系统] ").append(content).append('\n')
+                "assistant" -> {
+                    val sb = StringBuilder(content)
+                    msg.getAsJsonArray("tool_calls")?.forEach { tc ->
+                        val fn = runCatching { tc.asJsonObject.getAsJsonObject("function") }.getOrNull() ?: return@forEach
+                        val name = fn.stringOrNull("name").orEmpty()
+                        if (name.isEmpty()) return@forEach
+                        val args = fn.stringOrNull("arguments").orEmpty().ifBlank { "{}" }
+                        sb.append("\nTOOL_CALL: ").append(name).append('(').append(args).append(')')
+                    }
+                    val prefix = takePrefix(pending)
+                    val text = if (prefix.isNotEmpty()) prefix + "\n" + sb else sb.toString()
+                    out.add(textMessage("assistant", text))
+                }
+                "tool" -> {
+                    pending.append("[工具结果] ").append(content)
+                    val id = msg.stringOrNull("tool_call_id").orEmpty()
+                    if (id.isNotBlank()) pending.append("\n（以上是调用ID ").append(id).append(" 的真实返回结果）")
+                    pending.append('\n')
+                }
+                else -> {
+                    val prefix = takePrefix(pending)
+                    val text = if (prefix.isNotEmpty()) prefix + "\n" + content else content
+                    out.add(textMessage("user", text))
+                    hasUser = true
+                }
+            }
+        }
+        if (!hasUser) {
+            val rest = pending.toString().trim()
+            if (rest.isNotEmpty()) out.add(textMessage("user", rest))
+        } else if (pending.isNotEmpty()) {
+            out.add(textMessage("user", pending.toString().trim()))
+        }
+        return out
+    }
+
+    private fun takePrefix(pending: StringBuilder): String {
+        if (pending.isEmpty()) return ""
+        val text = pending.toString()
+        pending.setLength(0)
+        return text
+    }
+
+    private fun textMessage(role: String, text: String): JsonObject = JsonObject().apply {
+        addProperty("role", role)
+        add("content", JsonArray().apply {
+            add(JsonObject().apply {
+                addProperty("type", "text")
+                addProperty("text", text)
             })
+        })
+    }
+
+    /** 把 content 统一成纯文本：兼容字符串与 OpenAI 的 `[{type:text,text}]` 分段格式。 */
+    private fun contentText(msg: JsonObject): String {
+        val content = msg.get("content") ?: return ""
+        if (content.isJsonNull) return ""
+        if (content.isJsonPrimitive) return content.asString
+        if (!content.isJsonArray) return ""
+        val sb = StringBuilder()
+        for (part in content.asJsonArray) {
+            val obj = runCatching { part.asJsonObject }.getOrNull() ?: continue
+            val text = obj.get("text") ?: continue
+            if (text.isJsonPrimitive) sb.append(text.asString)
+        }
+        return sb.toString()
+    }
+
+    private fun askOnce(upstreamMessages: String, model: String): String {
+        val body = JsonObject().apply {
+            add("messages", JsonParser.parseString(upstreamMessages).asJsonArray)
             addProperty("model", model)
             addProperty("response_length", "Auto")
             addProperty("response_tone", "default")
@@ -113,6 +191,8 @@ class OneSearchProvider(
             "x-os" to "android",
             "Content-Type" to "application/json; charset=UTF-8",
             "Accept" to "text/event-stream",
+            // 缺 User-Agent 会被上游 Cloudflare 拦成 HTML 页面，必须带成官方客户端的 okhttp
+            "User-Agent" to "okhttp/4.12.0",
         )
         val conn = HttpSupport.open(
             "$BASE$CHAT_PATH", "POST", headers, body,
@@ -169,25 +249,6 @@ class OneSearchProvider(
 
     private fun buildUserHeader(userId: String, deviceId: String): String =
         "bundleId:$BUNDLE_ID/versionApp:$APP_VERSION/OS:Android/osVersion:27/userId:$userId/deviceId:$deviceId"
-
-    private fun questionOf(openAiBody: String): String {
-        val body = runCatching { JsonParser.parseString(openAiBody).asJsonObject }.getOrNull() ?: return ""
-        val messages = body.getAsJsonArray("messages") ?: return ""
-        for (i in messages.size() - 1 downTo 0) {
-            val msg = runCatching { messages[i].asJsonObject }.getOrNull() ?: continue
-            if (msg.stringOrNull("role") != "user") continue
-            val content = msg.get("content")
-            return when {
-                content == null || content.isJsonNull -> ""
-                content.isJsonPrimitive -> content.asString
-                content.isJsonArray -> content.asJsonArray.mapNotNull { part ->
-                    runCatching { part.asJsonObject }.getOrNull()?.stringOrNull("text")
-                }.joinToString("")
-                else -> ""
-            }
-        }
-        return ""
-    }
 
     private fun renderSse(text: String, model: String): String {
         val id = newCompletionId()
