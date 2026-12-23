@@ -132,7 +132,7 @@ curl http://127.0.0.1:8790/v1/chat/completions \
 | `raccoon` | 小浣熊（商汤） | `xiaohuanxiong.com` | OpenAI 结构被包在 `data` 里；字段用标准名（v2 LiteLLM 层不认 `max_new_tokens`） |
 | `chatgpt` | ChatGPT（OpenAI） | `chatgpt.com/backend-api/codex` | Codex 订阅额度（5 小时/周窗口）；OAuth 登录回调端口 1455 |
 | `custom:<key>` | 自定义 | 用户填写的 baseUrl | 任意 OpenAI 兼容中转站，一个 key = 一个账号 |
-| `muse` | Muse（muse.ai） | 自建 muse2api 服务 | 凭证 = 服务地址 + API Key；对话与生图走 OpenAI 兼容端点，视频暂无端点 |
+| `muse` | Muse（muse.ai） | 自建 muse2api 服务 | 凭证 = 服务地址 + API Key；对话与生图走 OpenAI 兼容端点；可应用内登录 muse.ai（WebView 抓 Cookie 推到 muse2api 账号池） |
 
 ---
 

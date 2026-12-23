@@ -20,6 +20,7 @@ import dev.aigw.core.provider.StreamFailureChatCall
 import dev.aigw.core.provider.StreamingChatCall
 import dev.aigw.core.provider.UpstreamError
 import dev.aigw.core.provider.isStreamingBody
+import dev.aigw.core.provider.newapi.CheckinCookie
 import dev.aigw.core.provider.requestedModelOf
 import dev.aigw.core.util.HttpSupport
 import dev.aigw.core.util.arrayOrNull
@@ -59,6 +60,16 @@ class MuseProvider(
         var apiKey = ""
         if (text.startsWith("{")) {
             val obj = runCatching { JsonParser.parseString(text).asJsonObject }.getOrNull() ?: return null
+            val cookies = obj.stringOrNull("museCookies").orEmpty()
+            if (cookies.isNotEmpty()) {
+                // 应用内登录（WebView 抓到的 muse.ai cookie）：推到 muse2api 的账号池，
+                // 本地的 Muse 账号仍是「服务地址 + API Key」这一条。
+                val b = normalizeBaseUrl(obj.stringOrNull("baseUrl").orEmpty())
+                val k = obj.stringOrNull("apiKey").orEmpty()
+                if (b.isEmpty() || k.isEmpty()) throw IllegalStateException("缺少 muse2api 服务地址或 API Key")
+                pushCookies(b, k, cookies)
+                return accountOf(b, k)
+            }
             baseUrl = obj.stringOrNull("baseUrl")
                 ?: obj.stringOrNull("base_url")
                 ?: obj.stringOrNull("url")
@@ -82,10 +93,77 @@ class MuseProvider(
         apiKey = apiKey.trim()
         if (baseUrl.isEmpty() || apiKey.isEmpty()) return null
 
+        return accountOf(baseUrl, apiKey)
+    }
+
+    /** 从服务地址与 API Key 构造本供应商的账号（uid 由两者哈希派生）。 */
+    private fun accountOf(baseUrl: String, apiKey: String): ProviderAccount {
         val uid = "muse-" + (baseUrl + "|" + apiKey).hashCode().toUInt().toString(16).padStart(8, '0')
         val host = runCatching { java.net.URI(baseUrl).host }.getOrNull().orEmpty()
         val nickname = if (host.isEmpty()) displayName else "Muse@$host"
         return ProviderAccount(id, uid, nickname, secretOf(baseUrl, apiKey))
+    }
+
+    /**
+     * 把应用内登录抓到的 muse.ai cookie 推到自建 muse2api 的账号池。
+     *
+     * muse2api 的「账号」就是 muse.ai 的网页登录态（核心是 HttpOnly 的 hatch_sess），
+     * 所以登录的产物落在服务端的账号池，本地的 Muse 账号仍是「服务地址 + API Key」这一条。
+     */
+    private fun pushCookies(baseUrl: String, apiKey: String, cookieString: String) {
+        val cookies = CheckinCookie.parse(cookieString)
+        if (cookies.isEmpty()) throw IllegalStateException("没有读到 muse.ai 的登录 cookie")
+        if (!cookies.containsKey("hatch_sess")) {
+            throw IllegalStateException("muse.ai 还没登录成功（缺少 hatch_sess cookie）")
+        }
+        val body = JsonObject().apply {
+            addProperty("cookie_header", CheckinCookie.format(cookies))
+            addProperty("label", "muse.ai")
+        }.toString()
+        val conn = try {
+            HttpSupport.open(
+                url = "$baseUrl/admin/accounts",
+                method = "POST",
+                headers = mapOf(
+                    "Authorization" to "Bearer $apiKey",
+                    "Content-Type" to "application/json",
+                    "Accept" to "application/json",
+                ),
+                body = body,
+                connectTimeoutMs = CONNECT_TIMEOUT_MS,
+                readTimeoutMs = 30_000,
+            )
+        } catch (e: Exception) {
+            throw IllegalStateException("连不上 muse2api：${e.message ?: "未知错误"}")
+        }
+        val status = try {
+            conn.responseCode
+        } catch (e: Exception) {
+            conn.disconnect()
+            throw IllegalStateException("连不上 muse2api：${e.message ?: "未知错误"}")
+        }
+        if (status !in 200..299) {
+            val errBody = runCatching { HttpSupport.readLimited(conn.errorStream) }.getOrDefault("")
+            conn.disconnect()
+            throw IllegalStateException(extractMessage(errBody).ifEmpty { "muse2api 返回 HTTP $status" })
+        }
+        val text = runCatching { conn.inputStream.use { HttpSupport.readLimited(it) } }.getOrDefault("")
+        conn.disconnect()
+        val obj = runCatching { JsonParser.parseString(text).asJsonObject }.getOrNull()
+            ?: throw IllegalStateException("muse2api 返回的不是合法 JSON")
+        val missing = StringBuilder()
+        obj.arrayOrNull("essential_missing")?.let { arr ->
+            for (element in arr) {
+                val name = runCatching { element.asString }.getOrNull().orEmpty()
+                if (name.isNotEmpty()) {
+                    if (missing.isNotEmpty()) missing.append("、")
+                    missing.append(name)
+                }
+            }
+        }
+        if (missing.isNotEmpty()) throw IllegalStateException("muse2api 提示缺少核心 cookie：$missing")
+        val count = obj.get("count")?.let { runCatching { it.asLong }.getOrNull() } ?: 0L
+        if (count <= 0) throw IllegalStateException("muse2api 没有接收账号：${text.take(200)}")
     }
 
     override fun listModels(account: ProviderAccount?): ProviderModelCatalogView {

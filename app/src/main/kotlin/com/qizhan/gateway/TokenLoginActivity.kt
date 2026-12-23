@@ -24,6 +24,8 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import dev.aigw.core.gateway.AccountImportGate
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
@@ -246,7 +248,17 @@ class TokenLoginActivity : ComponentActivity() {
                 return
             }
             CookieManager.getInstance().flush()
-            submit(target.buildPayload(cookie) ?: cookie, auto, cookie)
+            val payload = if (target.providerId == PROVIDER_MUSE) {
+                val p = museCookiePayload(cookie)
+                if (p == null) {
+                    setStatus("请先粘贴 muse2api 服务地址与 API Key 并点「导入」")
+                    return
+                }
+                p
+            } else {
+                target.buildPayload(cookie) ?: cookie
+            }
+            submit(payload, auto, cookie)
             return
         }
 
@@ -300,6 +312,8 @@ class TokenLoginActivity : ComponentActivity() {
                         result.ok -> {
                             toast("已添加：${result.nickname.ifEmpty { result.uid }}")
                             setResult(RESULT_OK)
+                            // 成功即停止轮询：抓到的 cookie 已入库，再轮询会重复提交／重复建号
+                            ready = false
                             setStatus("已保存账号「${result.nickname.ifEmpty { result.uid }}」，可返回")
                         }
                         else -> {
@@ -344,6 +358,27 @@ class TokenLoginActivity : ComponentActivity() {
         handler.post { status?.text = text }
     }
 
+    /**
+     * Muse 的登录产物不是本地账号，而是 muse2api 账号池里的一条 muse.ai 账号。
+     *
+     * 本地的 Muse 账号（服务地址 + API Key）要先存在：从它取 baseUrl/apiKey，
+     * 把抓到的 cookie（含 HttpOnly）摆在 museCookies 里交给 MuseProvider.importCredentials 推过去。
+     */
+    private fun museCookiePayload(cookie: String): String? {
+        val engine = (application as? AiGatewayApp)?.engine ?: return null
+        val status = engine.accounts(PROVIDER_MUSE).firstOrNull() ?: return null
+        val account = engine.account(PROVIDER_MUSE, status.uid) ?: return null
+        val obj = runCatching { JsonParser.parseString(account.secret).asJsonObject }.getOrNull() ?: return null
+        val baseUrl = obj.get("baseUrl")?.asString.orEmpty()
+        val apiKey = obj.get("apiKey")?.asString.orEmpty()
+        if (baseUrl.isEmpty() || apiKey.isEmpty()) return null
+        return JsonObject().apply {
+            addProperty("baseUrl", baseUrl)
+            addProperty("apiKey", apiKey)
+            addProperty("museCookies", cookie)
+        }.toString()
+    }
+
     private fun toast(text: String) {
         Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
     }
@@ -378,6 +413,7 @@ class TokenLoginActivity : ComponentActivity() {
         private const val POLL_MS = 1500L
         private const val LOGIN_TIMEOUT_MS = 300_000L
         private const val EXTRA_PROVIDER_ID = "provider_id"
+        private const val PROVIDER_MUSE = "muse"
         private const val DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
@@ -487,6 +523,16 @@ class TokenLoginActivity : ComponentActivity() {
                     listOf("uin=", "skey=", "p_uin=", "pt4_token=")
                         .any { cookie.contains(it) }
                 },
+            ),
+            Profile(
+                providerId = "muse",
+                title = "Muse",
+                tip = "登录 muse.ai 后自动抓取 cookie 并上传到自建 muse2api 的账号池",
+                loginUrl = "https://muse.ai/",
+                captureCookies = true,
+                cookieUrl = "https://muse.ai/",
+                // muse.ai 的主登录态在 HttpOnly 的 hatch_sess：document.cookie 看不到，CookieManager 能读
+                isRealLogin = { cookie -> cookie.contains("hatch_sess=") },
             ),
         )
     }

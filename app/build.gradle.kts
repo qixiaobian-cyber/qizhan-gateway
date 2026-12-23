@@ -35,8 +35,8 @@ android {
         minSdk = 26
         targetSdk = 36
         // 与上一版（238 / 2.38.8）区分开：同一版本号无法在真机上判断是否装上了新包。
-        versionCode = 274
-        versionName = "2.47.9-11prov"
+        versionCode = 275
+        versionName = "2.47.10-11prov"
     }
 
     buildFeatures {

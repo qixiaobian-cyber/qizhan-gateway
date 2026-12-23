@@ -86,8 +86,8 @@ object ProviderUiRegistry {
         PasteProviderUi(
             id = "muse", title = "Muse",
             blurb = "Muse（muse.ai）via 自建 muse2api 服务",
-            hint = "粘贴自建 muse2api 的服务地址与 API Key，如：http://192.168.1.5:18610 m2a_…（空白 / 换行 / | 分隔都可以）",
-            accent = Color(0xFF6A5ACD),
+            hint = "先粘贴自建 muse2api 的服务地址与 API Key（如：http://192.168.1.5:18610 m2a_…）并点「导入」；再点「应用内登录」用 muse.ai 账号登录，Cookie 会自动上传到 muse2api 账号池",
+            accent = Color(0xFF6A5ACD), needsLogin = true,
         ),
     ).associateBy { it.id }
 
