@@ -2278,7 +2278,41 @@ class GatewayHttpServer(
         if (model.isEmpty()) return body
         val obj = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull() ?: return body
         obj.addProperty("model", model)
-        return obj.toString()
+        return dropEmptyAssistantMessages(obj).toString()
+    }
+
+    /**
+     * 剔除「既无正文又无 tool_calls 的 assistant 消息」。
+     *
+     * 客户端在工具调用/中断后可能留下一条 content 为空的 assistant 占位，多数上游 tolerate，
+     * 但 Kimi-K3.2-Flash（codebuddy-global）会直接 400 `a message has empty content`（11151），
+     * 导致已有长对话一切到该模型就失败、新会话却正常。该消息对上下文无贡献，直接移除。
+     */
+    private fun dropEmptyAssistantMessages(obj: JsonObject): JsonObject {
+        val messages = obj.getAsJsonArray("messages") ?: return obj
+        val kept = com.google.gson.JsonArray()
+        for (element in messages) {
+            val msg = runCatching { element.asJsonObject }.getOrNull()
+            if (msg == null) {
+                kept.add(element)
+                continue
+            }
+            val isAssistant = msg.get("role")?.asString == "assistant"
+            val content = msg.get("content")
+            val hasText = content != null && !content.isJsonNull &&
+                (content.isJsonPrimitive && content.asString.isNotBlank() ||
+                    content.isJsonArray && content.asJsonArray.size() > 0)
+            val toolCalls = msg.getAsJsonArray("tool_calls")
+            val hasToolCalls = toolCalls != null && toolCalls.size() > 0
+            if (isAssistant && !hasText) {
+                // 带 tool_calls 时不能删（会破坏 tool/tool_call_id 配对），补一个占位正文即可
+                if (hasToolCalls) msg.addProperty("content", "...")
+                else continue
+            }
+            kept.add(msg)
+        }
+        obj.add("messages", kept)
+        return obj
     }
 
     private fun json(status: Int, body: String): NanoHTTPD.Response =

@@ -1336,10 +1336,15 @@ class CodeBuddyProvider internal constructor(
 
     /**
      * 模型目录请求头：同 [chatHeaders]，再叠加该区域的附加头（国际版要 `X-Agent-Type: main`）。
+     *
+     * 国际版的模型目录还会按 User-Agent 回不同清单：CLI 的 UA（`CLI/2.63.2 CodeBuddy/2.63.2`）
+     * 只给 28 个旧模型（缺 kimi-k3.2-flash / hy4.1-flash 等新增的），桌面端的 UA
+     * （`WorkBuddy/1.0.0`）才回完整的 42 个。所以目录请求单独覆写 User-Agent。
      */
     private fun modelsHeaders(credential: Credential): Map<String, String> = buildMap {
         putAll(chatHeaders(credential))
         putAll(endpoint(credential).extraHeaders)
+        if (regionOf(credential) == REGION_GLOBAL) put("User-Agent", DESKTOP_UA)
     }
 
     private fun billingHeaders(credential: Credential): Map<String, String> = buildMap {
@@ -1586,6 +1591,9 @@ class CodeBuddyProvider internal constructor(
 
         const val CLIENT_UA = "CLI/2.63.2 CodeBuddy/2.63.2"
 
+        /** 国际版模型目录用的桌面端 UA：CLI UA 会少拿一半模型（28 vs 42）。 */
+        const val DESKTOP_UA = "WorkBuddy/1.0.0"
+
         /**
          * 刷新响应既没给过期时间、新 token 也不是 JWT 时的兜底有效期（秒）。
          *
@@ -1758,7 +1766,8 @@ private fun normalizeCodeBuddyMessages(obj: JsonObject) {
     }
 
     // 11153「the conversation must end with a user message」：工具结果之后紧跟 user 消息
-    // （Claude Code 的提醒、任务中途输入、工具图片）会被上游拒；中间插一条空 assistant 即可通过。
+    // （Claude Code 的提醒、任务中途输入、工具图片）会被上游拒；中间插一条 assistant 占位即可通过。
+    // 占位正文**不能是空串**：Kimi-K3.2-Flash 会直接 400 `a message has empty content`（11151）。
     // Gson 的 JsonArray 没有 add(index, e)，所以新数组重建。
     val rebuilt = JsonArray()
     var prevRole: String? = null
@@ -1768,7 +1777,7 @@ private fun normalizeCodeBuddyMessages(obj: JsonObject) {
             rebuilt.add(
                 JsonObject().apply {
                     addProperty("role", "assistant")
-                    addProperty("content", "")
+                    addProperty("content", "...")
                 },
             )
         }
