@@ -2304,11 +2304,7 @@ class GatewayHttpServer(
                     content.isJsonArray && content.asJsonArray.size() > 0)
             val toolCalls = msg.getAsJsonArray("tool_calls")
             val hasToolCalls = toolCalls != null && toolCalls.size() > 0
-            if (isAssistant && !hasText) {
-                // 带 tool_calls 时不能删（会破坏 tool/tool_call_id 配对），补一个占位正文即可
-                if (hasToolCalls) msg.addProperty("content", "...")
-                else continue
-            }
+            if (isAssistant && !hasText && !hasToolCalls) continue
             kept.add(msg)
         }
         obj.add("messages", kept)

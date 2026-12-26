@@ -226,7 +226,8 @@ class CodeBuddyPayloadTest {
         ).getAsJsonArray("messages")
         assertEquals(5, messages.size())
         assertEquals("assistant", messages[3].asJsonObject.get("role").asString)
-        assertEquals("", messages[3].asJsonObject.get("content").asString)
+        // Kimi-K3.2-Flash 会拒空 content（11151），占位必须是非空文本
+        assertEquals("...", messages[3].asJsonObject.get("content").asString)
         assertEquals("user", messages[4].asJsonObject.get("role").asString)
     }
 
